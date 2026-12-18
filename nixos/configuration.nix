@@ -7,7 +7,9 @@
   pkgs,
   ...
 }:
-
+let
+  batteryLimitHelper = import ./pkgs/battery-limit-helper-package.nix { inherit pkgs; };
+in
 {
   imports = [
     ./hardware-configuration.nix
@@ -95,7 +97,30 @@
 
   boot.kernelPackages = pkgs.linuxPackages_latest;
 
+  # Acer Aspire A515-45 exposes no charge thresholds; its EC health mode is
+  # boolean-only and stops charging at ~80%. battery-limit.service replays
+  # the toggled state (default on) at boot, so no modprobe parameter here
+  # would only ever re-enable it.
+  boot.kernelModules = [ "acer-wmi-battery" ];
+  boot.extraModulePackages = [ config.boot.kernelPackages.acer-wmi-battery ];
+
+  systemd.services.battery-limit = {
+    description = "Apply Acer battery-limit (health mode) state";
+    after = [ "systemd-modules-load.service" ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${batteryLimitHelper} apply";
+      RemainAfterExit = true;
+    };
+  };
+
   hardware.graphics.enable = true;
+
+  # Load amdgpu in the initrd so the KMS takeover happens before
+  # systemd-vconsole-setup applies the console font; loading it late in
+  # stage 2 resets fbcon to the kernel's small default font.
+  boot.initrd.kernelModules = [ "amdgpu" ];
 
   hardware.bluetooth = {
     enable = true;
@@ -229,6 +254,8 @@
   security.polkit = {
     enable = true;
     enablePkexecWrapper = true;
+    # No rule for the battery-limit helper: pkexec's default auth_admin
+    # policy prompts via badged (services.badged in home/default.nix).
   };
 
   security.sudo-rs = {

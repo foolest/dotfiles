@@ -9,6 +9,7 @@
 
 {
   imports = [
+    ./bluetooth.nix
     ./caffeine.nix
     ./camera-notify.nix
     ./luciole.nix
@@ -17,6 +18,7 @@
     ./mic-notify.nix
     ./multimedia.nix
     ./nixvim.nix
+    ./reminder.nix
     ./tasks-due-notify.nix
   ];
 
@@ -140,7 +142,7 @@
       result-spacing = 12;
       border-width = 0;
       outline-width = 0;
-      # Every tofi menu (drun, power, Wi-Fi, files, kill, bzmenu) fuzzy-matches;
+      # Every tofi menu (drun, power, Wi-Fi, files, bzmenu) fuzzy-matches;
       # scripts that build tofi commands also pass --fuzzy-match explicitly.
       fuzzy-match = true;
 
@@ -166,6 +168,7 @@
     telemetry.enable = false;
     providers = [
       "opencode"
+      "codex"
     ];
   };
 

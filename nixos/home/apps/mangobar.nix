@@ -15,10 +15,18 @@ let
   # the budget per basedir and per fallback stage, keeping the per-scan cap,
   # and adds a hard 800k-entry total cap per lookup so the resets cannot
   # multiply one uncached lookup's worst-case scan without bound.
+  #
+  # mangobar-block-rt-signals.patch: block RT signals in main() until the
+  # custom-module handlers are installed late in startup. An early
+  # SIGRTMIN+8 from boot-time mic/camera probes otherwise kills the bar
+  # (default: terminate) and RestartSec=3 blanks it for seconds.
   mangobarPatched =
     (inputs.mangobar.packages.${pkgs.stdenv.hostPlatform.system}.mangobar).overrideAttrs
       (old: {
-        patches = (old.patches or [ ]) ++ [ ../../patches/mangobar-icon-budget.patch ];
+        patches = (old.patches or [ ]) ++ [
+          ../../patches/mangobar-icon-budget.patch
+          ../../patches/mangobar-block-rt-signals.patch
+        ];
       });
 
   # Mic/camera privacy indicator (custom/devices below): the watcher
@@ -34,6 +42,11 @@ let
   # from pkgs/airplane-package.nix; its --bar-status prints the plane
   # icon only while airplane mode is on.
   airplane = import ../../pkgs/airplane-package.nix { inherit pkgs; };
+
+  # Bluetooth indicator (custom/bluetooth below): the status/watch
+  # script from pkgs/bluetooth-package.nix; the bluetooth-bar service
+  # (bluetooth.nix) signals the bar on BlueZ changes.
+  bluetooth = import ../../pkgs/bluetooth-package.nix { inherit pkgs; };
 in
 {
   home.packages = with pkgs; [
@@ -60,6 +73,7 @@ in
         "custom/caffeine"
         "custom/airplane"
         "custom/devices"
+        "custom/bluetooth"
         "pulseaudio"
         "network"
         "backlight"
@@ -150,6 +164,19 @@ in
         exec = "${airplane} --bar-status";
         format = "{}";
         signal = 10; # must match bar_signal in pkgs/airplane-package.nix
+      };
+
+      # Bluetooth indicator: present only while the adapter is powered
+      # (--bar-status prints the nf-md-bluetooth icon, U+F00AF, alone
+      # with nothing connected and followed by the connected devices'
+      # names otherwise; empty while off). The bluetooth-bar watcher
+      # (bluetooth.nix) signals SIGRTMIN+11 on BlueZ Powered/Connected/
+      # Alias changes to re-run it. No interval: no polling.
+      "custom/bluetooth" = {
+        exec = "${bluetooth} --bar-status";
+        format = "{}";
+        signal = 11; # must match bar_signal in pkgs/bluetooth-package.nix
+        on-click = "foot -e bluetui";
       };
 
       # Privacy indicator: present only while the mic/camera is actually
@@ -309,10 +336,12 @@ in
       }
 
       /* Only rendered while mic/camera is active or caffeine/airplane is
-         on (empty otherwise), so always the earthy Gruvbox yellow (base0A). */
+         on or Bluetooth is powered (empty otherwise), so always the
+         earthy Gruvbox yellow (base0A). */
       #custom-devices,
       #custom-caffeine,
-      #custom-airplane {
+      #custom-airplane,
+      #custom-bluetooth {
         background-color: ${base0A};
         color: ${base00};
       }

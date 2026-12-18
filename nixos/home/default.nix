@@ -25,6 +25,10 @@
     ./stylix.nix
   ];
 
+  # badged is this session's polkit authentication agent: it registers on
+  # the session bus so pkexec and other polkit clients (e.g. the tofi
+  # battery-limit toggle) can prompt for admin authentication. Without
+  # it, privileged helpers would fail instead of prompting.
   services.badged = {
     enable = true;
     package = (inputs.badged.packages.${pkgs.stdenv.hostPlatform.system}.badged).overrideAttrs (old: {

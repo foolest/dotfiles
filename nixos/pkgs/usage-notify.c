@@ -101,10 +101,10 @@ static void notify_user(const char *app, const char *summary, const char *body)
 /* SIGRTMIN+BAR_SIGNAL_OFFSET to mangobar, whose custom module then   */
 /* re-runs --bar-status. Mangobar renders no entry at all for empty   */
 /* output, so the indicator only exists while a device is active.     */
-/* BAR_SIGNAL_OFFSET must match "signal" in mangobar.nix. If a signal */
-/* lands in the milliseconds before mangobar installs its handler at  */
-/* startup (default action: terminate), its systemd unit restarts it  */
-/* and the startup exec re-reads the state files.                     */
+/* BAR_SIGNAL_OFFSET must match "signal" in mangobar.nix. Mangobar     */
+/* blocks RT signals until its handlers are installed (see             */
+/* patches/mangobar-block-rt-signals.patch), so early signals stay      */
+/* pending instead of terminating it.                                  */
 /* ------------------------------------------------------------------ */
 
 #define BAR_SIGNAL_OFFSET 8

@@ -1,6 +1,11 @@
 # Mango window manager: keybinds, window rules and appearance. Owns the tools
 # its binds launch and Flameshot's tray/colour fix.
-{ config, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   # Save then copy with wl-copy so Flameshot stays one-shot: no D-Bus daemon
@@ -101,9 +106,18 @@ let
   # power menu below and reported by mangobar's custom/airplane module.
   airplane = import ../../pkgs/airplane-package.nix { inherit pkgs; };
 
+  # Battery limit (script in pkgs/battery-limit-package.nix): Acer health
+  # mode (~80% cap) toggled from the power menu below; the write itself
+  # goes through a pkexec root helper (badged prompts for the password).
+  batteryLimit = import ../../pkgs/battery-limit-package.nix { inherit pkgs; };
+
+  # One-off reminders (script in pkgs/reminder-package.nix): the
+  # tofi UI on Super+Shift+J, beside Super+J's tasks editor.
+  reminder = import ../../pkgs/reminder-package.nix { inherit pkgs; };
+
   # tofi power menu on Super+Shift+L.
   powerMenu = pkgs.writeShellScript "tofi-power" ''
-    choice=$(printf '%s\n' shutdown restart lock 'turn off screen' logout caffeine airplane \
+    choice=$(printf '%s\n' shutdown restart lock 'turn off screen' logout caffeine airplane battery-limit \
       | ${pkgs.tofi}/bin/tofi --prompt-text 'power: ' --fuzzy-match true) || exit 0
     case "$choice" in
       shutdown) ${pkgs.systemd}/bin/systemctl poweroff ;;
@@ -113,6 +127,7 @@ let
       logout) ${config.wayland.windowManager.mango.package}/bin/mmsg dispatch quit ;;
       caffeine) ${caffeine} toggle ;;
       airplane) ${airplane} toggle ;;
+      battery-limit) ${batteryLimit} toggle ;;
     esac
   '';
 
@@ -182,6 +197,19 @@ let
     ssid=''${choice%%$'\t'*}
     [ -n "$ssid" ] || exit 0
 
+    # tofi normalizes its input to NFD; map the chosen SSID back to the
+    # original nmcli value so nmcli comparisons and connects use exact bytes.
+    ssid=$(printf '%s\n' "$full" \
+      | ${pkgs.perl}/bin/perl -CSDA -MUnicode::Normalize -e '
+        my $want = shift;
+        while (<STDIN>) {
+          chomp;
+          my ($ssid) = split /\t/;
+          if (NFD($ssid) eq $want) { print $ssid; last }
+        }
+      ' "$ssid")
+    [ -n "$ssid" ] || exit 0
+
     info=$(printf '%s\n' "$full" | awk -F'\t' -v want="$ssid" '
       $1 == want { print ($4 == "*" ? "true" : "false") "\t" $3; exit }')
     case "$info" in *$'\t'*) ;; *) exit 0 ;; esac
@@ -236,7 +264,17 @@ let
         | ${pkgs.tofi}/bin/tofi --prompt-text 'file: ' --fuzzy-match true
     ) || exit 0
     [ -n "$choice" ] || exit 0
-    ${pkgs.xdg-utils}/bin/xdg-open "$HOME/$choice" \
+    path="$HOME/$choice"
+    # tofi normalizes stdin to NFD for accent-insensitive matching, so
+    # precomposed filenames come back decomposed; try their NFC form too.
+    if [ ! -e "$path" ]; then
+      nfc=$(printf '%s\n' "$choice" \
+        | ${pkgs.perl}/bin/perl -CS -MUnicode::Normalize -pe '$_ = NFC($_)')
+      if [ -n "$nfc" ] && [ -e "$HOME/$nfc" ]; then
+        path="$HOME/$nfc"
+      fi
+    fi
+    ${pkgs.xdg-utils}/bin/xdg-open "$path" \
       || ${pkgs.libnotify}/bin/notify-send 'file' "Could not open $choice"
   '';
 
@@ -256,107 +294,298 @@ let
     exec ${pkgs.foot}/bin/foot -e ${config.programs.nixvim.build.package}/bin/nvim "$file"
   '';
 
-  # tofi app killer on Super+K (SIGTERM, graceful window close first)
-  # and Super+Shift+K (SIGKILL immediately, no graceful close): list
-  # running applications (grouped by app_id, one entry per app however
-  # many windows/processes it has), then kill the whole app, not just
-  # one process. The app is signalled via its systemd scope when it
-  # has one (D-Bus/portal and Flatpak launches: app-<appid>-<pid>.scope
-  # under app.slice, which contains every process of the app) or, for
-  # Mango-spawned apps sharing the session scope, its whole process
-  # tree. --kill selects SIGKILL and skips the graceful close.
-  killMenu = pkgs.writeShellApplication {
-    name = "tofi-kill";
-    runtimeInputs = [
-      config.wayland.windowManager.mango.package # mmsg
-      pkgs.coreutils
-      pkgs.jq
-      pkgs.libnotify
-      pkgs.procps # pgrep
-      pkgs.systemd # systemctl
-      pkgs.tofi
-    ];
-    text = ''
-      # Descendants of a pid, deepest first, pid itself last.
-      collect_descendants() {
-        local pid=$1 child
-        for child in $(pgrep -P "$pid" 2>/dev/null || true); do
-          collect_descendants "$child"
-          printf '%s\n' "$child"
-        done
-        printf '%s\n' "$pid"
-      }
+  # Super+D projector mirror toggle: Mango cannot clone an output, so
+  # wl-mirror captures the built-in panel fullscreen on the first other
+  # lit output. --fullscreen-output names that output but Mango ignores
+  # it (fullscreen lands on the focused monitor), so the window is
+  # moved by its unique --title with mmsg tagmon and focus returned to
+  # the source. Toggling again kills wl-mirror, leaving the external
+  # output at its kanshi extended layout. The pidfile is the toggle
+  # state; a pid whose cmdline is not wl-mirror (mirror exited, e.g.
+  # projector unplugged, pid since reused) is stale state, not a mirror.
+  mirrorToggle = pkgs.writeShellScript "mango-mirror" ''
+    wl_mirror="${pkgs.wl-mirror}/bin/wl-mirror"
+    mmsg="${config.wayland.windowManager.mango.package}/bin/mmsg"
+    wlr_randr="${pkgs.wlr-randr}/bin/wlr-randr"
+    jq="${pkgs.jq}/bin/jq"
+    head="${pkgs.coreutils}/bin/head"
+    sleep="${pkgs.coreutils}/bin/sleep"
+    grep="${pkgs.gnugrep}/bin/grep"
+    notify_send="${pkgs.libnotify}/bin/notify-send"
+    title="mango-mirror"
+    runtime="''${XDG_RUNTIME_DIR:-/tmp}"
+    pidfile="$runtime/mango-mirror.pid"
 
-      signal=TERM
-      prompt='kill app: '
-      if [ "''${1:-}" = "--kill" ]; then
-        signal=KILL
-        prompt='kill -9 app: '
+    is_mirror() {
+      [ -n "''${1:-}" ] && [ -f "/proc/$1/cmdline" ] \
+        && "$grep" -aq wl-mirror "/proc/$1/cmdline" 2>/dev/null
+    }
+
+    # Serialise toggles; wl-mirror must not inherit the lock fd (9>&-)
+    # or it would hold the flock for as long as the mirror runs.
+    exec 9>"$runtime/mango-mirror.lock"
+    ${pkgs.util-linux}/bin/flock 9
+
+    if [ -f "$pidfile" ]; then
+      pid=$(cat "$pidfile")
+      if is_mirror "$pid"; then
+        kill "$pid" 2>/dev/null || true
+        rm -f "$pidfile"
+        "$notify_send" --app-name=Display "Projector mirror off" >/dev/null 2>&1 || true
+        exit 0
       fi
+      rm -f "$pidfile"
+    fi
 
-      clients=$(mmsg get all-clients 2>/dev/null) || exit 0
-      list=$(printf '%s' "$clients" | jq -r '
-        .clients
-        | group_by(.appid)
-        | map({
-            appid: .[0].appid,
-            titles: ([.[].title | gsub("[\t\n]"; " ")] | join("; ")),
-            count: length
-          })
-        | .[] | [.appid, "\(.titles) (\(.count) window(s))"] | @tsv')
-      [ -n "$list" ] || exit 0
-
-      choice=$(printf '%s\n' "$list" | tofi --prompt-text "$prompt" --fuzzy-match true) || exit 0
-      appid=''${choice%%$'\t'*}
-      [ -n "$appid" ] || exit 0
-
-      pids=$(printf '%s' "$clients" | jq -r --arg app "$appid" '.clients[] | select(.appid == $app) | .pid' | sort -u)
-      ids=$(printf '%s' "$clients" | jq -r --arg app "$appid" '.clients[] | select(.appid == $app) | .id')
-      [ -n "$pids" ] || exit 0
-
-      # Decide how the whole app dies before asking windows to close
-      # (a process that exits on close may reparent its children).
-      scopes=()
-      tree_pids=()
-      while read -r pid; do
-        [ -n "$pid" ] && [ -d "/proc/$pid" ] || continue
-        read -r cgroup_line < "/proc/$pid/cgroup" || continue
-        cgroup=''${cgroup_line#0::}
-        unit=$(basename "$cgroup")
-        parent=$(basename "$(dirname "$cgroup")")
-        if [ "$parent" = "app.slice" ]; then
-          case "$unit" in
-            app-*.scope) scopes+=("$unit"); continue ;;
-          esac
-        fi
-        while read -r member; do
-          tree_pids+=("$member")
-        done < <(collect_descendants "$pid")
-      done <<< "$pids"
-
-      # Graceful close first (SIGTERM mode only), then signal
-      # whatever remains of the app.
-      if [ "$signal" = TERM ]; then
-        while read -r id; do
-          [ -n "$id" ] || continue
-          mmsg dispatch killclient "client,$id" >/dev/null 2>&1 || true
-        done <<< "$ids"
+    enabled=$("$wlr_randr" --json 2>/dev/null | "$jq" -r '.[] | select(.enabled) | .name') || enabled=""
+    source=""
+    for name in $enabled; do
+      case "$name" in
+        eDP-* | LVDS-* | DSI-*) source="$name"; break ;;
+      esac
+    done
+    [ -n "$source" ] || source=$(printf '%s\n' "$enabled" | "$head" -n 1)
+    dest=""
+    for name in $enabled; do
+      if [ -n "$name" ] && [ "$name" != "$source" ]; then
+        dest="$name"
+        break
       fi
+    done
+    if [ -z "$dest" ]; then
+      "$notify_send" --app-name=Display "No external display found" >/dev/null 2>&1 || true
+      exit 0
+    fi
 
-      for unit in "''${scopes[@]}"; do
-        systemctl --user kill --signal="SIG$signal" "$unit" >/dev/null 2>&1 || true
-      done
-      for pid in "''${tree_pids[@]}"; do
-        kill "-$signal" "$pid" 2>/dev/null || true
-      done
+    "$wl_mirror" --scaling fit --fullscreen-output "$dest" --fullscreen \
+      --title "$title" "$source" >"$runtime/mango-mirror.log" 2>&1 </dev/null 9>&- &
+    pid=$!
+    printf '%s\n' "$pid" > "$pidfile"
 
-      if [ "$signal" = KILL ]; then
-        notify-send --app-name=Kill "Application SIGKILLed" "$appid" || true
-      else
-        notify-send --app-name=Kill "Application killed" "$appid" || true
-      fi
-    '';
-  };
+    # Poll briefly for the mirror client to map, then move it to the
+    # projector; on failure kill it, so the laptop screen is never
+    # left showing its own fullscreen mirror (a feedback tunnel).
+    id=""
+    tries=0
+    while [ "$tries" -lt 40 ]; do
+      kill -0 "$pid" 2>/dev/null || break
+      id=$("$mmsg" get all-clients 2>/dev/null \
+        | "$jq" -r --arg title "$title" '.clients[]? | select(.title == $title) | .id' \
+        | "$head" -n 1) || id=""
+      [ -n "$id" ] && break
+      tries=$((tries + 1))
+      "$sleep" 0.1
+    done
+    if [ -z "$id" ]; then
+      kill "$pid" 2>/dev/null || true
+      rm -f "$pidfile"
+      "$notify_send" --app-name=Display "Could not start projector mirror" >/dev/null 2>&1 || true
+      exit 0
+    fi
+    "$mmsg" dispatch "tagmon,$dest" "client,$id" >/dev/null 2>&1 || true
+    "$mmsg" dispatch "focusmon,$source" >/dev/null 2>&1 || true
+    "$notify_send" --app-name=Display "Mirroring $source to $dest" >/dev/null 2>&1 || true
+  '';
+
+  # All keybinds: settings.bind is this list, and the Super+Shift+?
+  # cheatsheet below is generated from it, so the two cannot drift.
+  binds = [
+    "SUPER,Return,spawn,foot"
+    "SUPER,p,spawn_shell,tofi-drun --drun-launch=true"
+    "SUPER,e,spawn,luciole"
+    "SUPER,l,spawn,${lockAndScreenOff}"
+    "SUPER+SHIFT,L,spawn,${powerMenu}"
+    "SUPER,n,spawn,${wifiMenu}"
+    "SUPER,o,spawn,${fileMenu}"
+    "SUPER,j,spawn,${tasksEditor}"
+    "SUPER+SHIFT,J,spawn,${reminder}/bin/remind"
+    "SUPER,d,spawn,${mirrorToggle}"
+    "SUPER,k,spawn,${pkgs.mako}/bin/makoctl dismiss"
+    # Fallback if the screen-off watcher ever dies: toggles monitors
+    # directly, input still reaches the compositor while asleep.
+    "SUPER+SHIFT,o,sleep_toggle_monitor,.*"
+    # bzmenu has no tofi launcher, so use its custom stdin mode.
+    "SUPER,b,spawn_shell,bzmenu -l custom --launcher-command \"tofi --prompt-text '{hint}' --fuzzy-match true\""
+    "SUPER+SHIFT,b,spawn_shell,foot -e bluetui"
+    "SUPER,q,killclient"
+    "SUPER,m,reload_config"
+    "SUPER+SHIFT,M,quit"
+    "SUPER,space,zoom"
+    "SUPER,f,togglefloating"
+    "SUPER+SHIFT,f,togglefullscreen"
+    "SUPER,t,togglefloating"
+    "SUPER,i,switch_layout"
+    "SUPER+SHIFT,question,spawn_shell,mango-keybinds"
+
+    "NONE,Print,spawn,${screenshotRegion}"
+    "SHIFT,Print,spawn,${screenshotFull}"
+
+    "SUPER,1,view,1"
+    "SUPER,2,view,2"
+    "SUPER,3,view,3"
+    "SUPER,4,view,4"
+    "SUPER,5,view,5"
+    "SUPER,6,view,6"
+    "SUPER,7,view,7"
+    "SUPER,8,view,8"
+    "SUPER,9,view,9"
+
+    "SUPER+SHIFT,1,tag,1"
+    "SUPER+SHIFT,2,tag,2"
+    "SUPER+SHIFT,3,tag,3"
+    "SUPER+SHIFT,4,tag,4"
+    "SUPER+SHIFT,5,tag,5"
+    "SUPER+SHIFT,6,tag,6"
+    "SUPER+SHIFT,7,tag,7"
+    "SUPER+SHIFT,8,tag,8"
+    "SUPER+SHIFT,9,tag,9"
+
+    "SUPER,Left,focusdir,left"
+    "SUPER,Right,focusdir,right"
+    "SUPER,Up,focusdir,up"
+    "SUPER,Down,focusdir,down"
+
+    "SUPER+SHIFT,Left,tagmon,left"
+    "SUPER+SHIFT,Right,tagmon,right"
+    "SUPER+SHIFT,Up,tagmon,up"
+    "SUPER+SHIFT,Down,tagmon,down"
+
+    "NONE,XF86MonBrightnessUp,spawn,brightnessctl set +5%"
+    "NONE,XF86MonBrightnessDown,spawn,brightnessctl set 5%-"
+
+    "NONE,XF86AudioRaiseVolume,spawn,wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"
+    "NONE,XF86AudioLowerVolume,spawn,wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"
+    "NONE,XF86AudioMute,spawn,wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+    "NONE,XF86AudioMicMute,spawn,wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"
+  ];
+
+  # Super+Shift+? cheatsheet: vertical tofi over a text rendering of
+  # binds plus the mousebinds; the selection is ignored (Enter/Esc
+  # just dismisses, as with the other menus). Sized for the full list,
+  # unlike the horizontal one-line launchers. binds reaches this
+  # script by name through home.packages: embedding its store path in
+  # binds would make the script's own derivation self-referential.
+  keybindHelp =
+    let
+      prettyMod =
+        mod:
+        ({
+          SUPER = "Super";
+          SHIFT = "Shift";
+          CTRL = "Ctrl";
+          ALT = "Alt";
+        }).${mod} or mod;
+      prettyKey =
+        key:
+        ({
+          Return = "Enter";
+          space = "Space";
+          question = "?";
+        }).${key} or key;
+      # Spawn targets embed store paths, whose derivation context
+      # splitString would propagate into every substring (and attrset
+      # lookups on those then fail); discarding it leaves the text.
+      combo =
+        bind:
+        let
+          parts = lib.splitString "," (builtins.unsafeDiscardStringContext bind);
+          mods = lib.filter (m: m != "NONE") (lib.splitString "+" (lib.elemAt parts 0));
+          key = prettyKey (lib.elemAt parts 1);
+        in
+        if mods == [ ] then key else "${lib.concatMapStringsSep "+" prettyMod mods}+${key}";
+      spawnLabel =
+        target:
+        let
+          words = lib.splitString " " target;
+          first = lib.elemAt words 0;
+          # Store paths are "<32-char hash>-<name>"; drop the hash.
+          stripHash =
+            path:
+            let
+              parts = lib.splitString "-" (baseNameOf path);
+            in
+            if lib.length parts > 1 && lib.stringLength (lib.elemAt parts 0) == 32 then
+              lib.concatStringsSep "-" (lib.drop 1 parts)
+            else
+              baseNameOf path;
+        in
+        if lib.hasSuffix "tofi-power" target then
+          "Power menu"
+        else if lib.hasSuffix "tofi-wifi" target then
+          "Wi-Fi menu"
+        else if lib.hasSuffix "tofi-file" target then
+          "File picker"
+        else if lib.hasSuffix "mango-tasks" target then
+          "Tasks"
+        else if lib.hasSuffix "/bin/remind" target then
+          "Reminder (tofi)"
+        else if lib.hasSuffix "waylock-lock-screen-off" target then
+          "Lock + screen off"
+        else if lib.hasSuffix "mango-screenshot-full" target then
+          "Screenshot (full screen)"
+        else if lib.hasSuffix "mango-screenshot" target then
+          "Screenshot (region)"
+        else if lib.hasSuffix "mango-mirror" target then
+          "Toggle projector mirror"
+        else if lib.hasInfix "/bin/makoctl" target then
+          "Dismiss newest notification"
+        else if first == "mango-keybinds" then
+          "Show keybinds"
+        else if lib.hasInfix "bluetui" target then
+          "Bluetooth manager"
+        else if first == "bzmenu" then
+          "Bluetooth menu"
+        else if first == "tofi-drun" then
+          "App launcher"
+        else if first == "foot" then
+          "Terminal"
+        else if first == "luciole" then
+          "File manager"
+        else
+          stripHash first
+          + lib.optionalString (lib.length words > 1) " ${lib.concatStringsSep " " (lib.drop 1 words)}";
+      describe =
+        bind:
+        let
+          parts = lib.splitString "," (builtins.unsafeDiscardStringContext bind);
+          action = lib.elemAt parts 2;
+          arg = lib.concatStringsSep "," (lib.drop 3 parts);
+          label =
+            if action == "spawn" || action == "spawn_shell" then
+              spawnLabel arg
+            else
+              ({
+                killclient = "Close window";
+                reload_config = "Reload Mango config";
+                quit = "Quit Mango (logout)";
+                zoom = "Zoom (swap master)";
+                togglefloating = "Toggle floating";
+                togglefullscreen = "Toggle fullscreen";
+                switch_layout = "Switch layout (monocle/tile)";
+                view = "Go to tag ${arg}";
+                tag = "Send window to tag ${arg}";
+                focusdir = "Focus ${arg}";
+                tagmon = "Send window to monitor ${arg}";
+                sleep_toggle_monitor = "Toggle monitor sleep";
+              }).${action} or "${action} ${arg}";
+        in
+        "${combo bind}  ${label}";
+      lines = (map describe binds) ++ [
+        "Super+Left-drag  Move window"
+        "Super+Shift+Left-drag  Resize window"
+      ];
+    in
+    pkgs.writeShellApplication {
+      name = "mango-keybinds";
+      runtimeInputs = [ pkgs.tofi ];
+      text = ''
+        printf '%s\n' ${lib.concatMapStringsSep " " (line: lib.escapeShellArg line) lines} \
+          | tofi --prompt-text 'keybinds: ' --horizontal=false --anchor=top \
+              --width=60% --height=90% --padding-top=8 --padding-bottom=8 \
+              --fuzzy-match=true >/dev/null 2>&1 || true
+      '';
+    };
+
 in
 {
   home.packages = with pkgs; [
@@ -366,6 +595,9 @@ in
     bluetui
     wlopm
     swaybg
+    wl-mirror
+    jq
+    keybindHelp
   ];
 
   # Idle: screen off at 5 min, lock at 10, suspend (already locked) at 15
@@ -405,7 +637,6 @@ in
       xkb_rules_layout = "br";
 
       border_radius = 0;
-      no_border_when_single = 1;
       root_color = col "base00";
       border_color = col "base03";
       focus_color = col "base0B";
@@ -414,6 +645,9 @@ in
       scratchpad_color = col "base0D";
       global_color = col "base0E";
       overlay_color = col "base0C";
+
+      gap_outer_horizontal = 15;
+      gap_outer_vertical = 15;
 
       cursor_size = config.stylix.cursor.size;
       cursor_theme = config.stylix.cursor.name;
@@ -453,73 +687,7 @@ in
       # first press always enters monocle and the next returns to tile.
       circle_layout = "monocle,tile";
 
-      bind = [
-        "SUPER,Return,spawn,foot"
-        "SUPER,p,spawn_shell,tofi-drun --drun-launch=true"
-        "SUPER,e,spawn,luciole"
-        "SUPER,l,spawn,${lockAndScreenOff}"
-        "SUPER+SHIFT,L,spawn,${powerMenu}"
-        "SUPER,n,spawn,${wifiMenu}"
-        "SUPER,o,spawn,${fileMenu}"
-        "SUPER,j,spawn,${tasksEditor}"
-        "SUPER,k,spawn,${killMenu}"
-        "SUPER+SHIFT,K,spawn_shell,${killMenu} --kill"
-        # Fallback if the screen-off watcher ever dies: toggles monitors
-        # directly, input still reaches the compositor while asleep.
-        "SUPER+SHIFT,o,sleep_toggle_monitor,.*"
-        # bzmenu has no tofi launcher, so use its custom stdin mode.
-        "SUPER,b,spawn_shell,bzmenu -l custom --launcher-command \"tofi --prompt-text '{hint}' --fuzzy-match true\""
-        "SUPER+SHIFT,b,spawn_shell,foot -e bluetui"
-        "SUPER,q,killclient"
-        "SUPER,m,reload_config"
-        "SUPER+SHIFT,M,quit"
-        "SUPER,space,zoom"
-        "SUPER,f,togglefloating"
-        "SUPER+SHIFT,f,togglefullscreen"
-        "SUPER,t,togglefloating"
-        "SUPER,i,switch_layout"
-
-        "NONE,Print,spawn,${screenshotRegion}"
-        "SHIFT,Print,spawn,${screenshotFull}"
-
-        "SUPER,1,view,1"
-        "SUPER,2,view,2"
-        "SUPER,3,view,3"
-        "SUPER,4,view,4"
-        "SUPER,5,view,5"
-        "SUPER,6,view,6"
-        "SUPER,7,view,7"
-        "SUPER,8,view,8"
-        "SUPER,9,view,9"
-
-        "SUPER+SHIFT,1,tag,1"
-        "SUPER+SHIFT,2,tag,2"
-        "SUPER+SHIFT,3,tag,3"
-        "SUPER+SHIFT,4,tag,4"
-        "SUPER+SHIFT,5,tag,5"
-        "SUPER+SHIFT,6,tag,6"
-        "SUPER+SHIFT,7,tag,7"
-        "SUPER+SHIFT,8,tag,8"
-        "SUPER+SHIFT,9,tag,9"
-
-        "SUPER,Left,focusdir,left"
-        "SUPER,Right,focusdir,right"
-        "SUPER,Up,focusdir,up"
-        "SUPER,Down,focusdir,down"
-
-        "SUPER+SHIFT,Left,tagmon,left"
-        "SUPER+SHIFT,Right,tagmon,right"
-        "SUPER+SHIFT,Up,tagmon,up"
-        "SUPER+SHIFT,Down,tagmon,down"
-
-        "NONE,XF86MonBrightnessUp,spawn,brightnessctl set +5%"
-        "NONE,XF86MonBrightnessDown,spawn,brightnessctl set 5%-"
-
-        "NONE,XF86AudioRaiseVolume,spawn,wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+"
-        "NONE,XF86AudioLowerVolume,spawn,wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"
-        "NONE,XF86AudioMute,spawn,wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
-        "NONE,XF86AudioMicMute,spawn,wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"
-      ];
+      bind = binds;
 
       mousebind = [
         "SUPER,btn_left,moveresize,curmove"
