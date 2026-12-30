@@ -1,0 +1,101 @@
+--- a/tray.c
++++ b/tray.c
+@@ -306,9 +306,16 @@
+   int score; // higher is better: png + size proximity
+ } IconCandidate;
+ 
+-// Max entries scanned per lookup
++// Max entries scanned per basedir/stage, so one huge theme directory
++// cannot exhaust the budget shared by the fallback searches after it.
+ #define MAX_ICON_LOOKUP_ENTRIES 200000
+ 
++// Hard cap on total entries scanned by one find_icon lookup across all
++// stages: the per-basedir/per-stage resets above must not multiply the
++// worst-case work of a single (uncached) lookup without bound.
++#define MAX_ICON_LOOKUP_TOTAL_ENTRIES (4 * MAX_ICON_LOOKUP_ENTRIES)
++static int icon_lookup_total_budget;
++
+ // Icon name -> path cache, avoids full theme scans on every NewIcon
+ #define ICON_CACHE_MAX 64
+ typedef struct {
+@@ -335,14 +342,15 @@
+                              int depth, IconCandidate *cands, int *count,
+                              int *budget, int base_score,
+                              const char variants[][128], int nvariants) {
+-  if (*budget <= 0)
++  if (*budget <= 0 || icon_lookup_total_budget <= 0)
+     return;
+   DIR *d = opendir(base);
+   if (!d)
+     return;
+   struct dirent *e;
+-  while ((e = readdir(d)) && *budget > 0) {
++  while ((e = readdir(d)) && *budget > 0 && icon_lookup_total_budget > 0) {
+     (*budget)--;
++    icon_lookup_total_budget--;
+     if (e->d_name[0] == '.')
+       continue;
+     if (*count >= MAX_ICON_CANDIDATES)
+@@ -434,14 +442,19 @@
+                              int pri, const char variants[][128],
+                              int nvariants) {
+   for (int i = 0; i < tray->basedir_count && *count < MAX_ICON_CANDIDATES &&
+-                     *budget > 0;
++                    icon_lookup_total_budget > 0;
+        i++) {
++    /* Fresh budget per basedir: one huge theme directory must not starve
++       the remaining basedirs. */
++    *budget = MAX_ICON_LOOKUP_ENTRIES;
+     DIR *rd = opendir(tray->basedirs[i]);
+     if (!rd)
+       continue;
+     struct dirent *e;
+-    while ((e = readdir(rd)) && *count < MAX_ICON_CANDIDATES && *budget > 0) {
++    while ((e = readdir(rd)) && *count < MAX_ICON_CANDIDATES && *budget > 0 &&
++           icon_lookup_total_budget > 0) {
+       (*budget)--;
++      icon_lookup_total_budget--;
+       if (e->d_name[0] == '.' || strcmp(e->d_name, dir_name) != 0)
+         continue;
+       char p[1600];
+@@ -486,6 +499,7 @@
+   IconCandidate cands[MAX_ICON_CANDIDATES];
+   int count = 0;
+   int budget = MAX_ICON_LOOKUP_ENTRIES;
++  icon_lookup_total_budget = MAX_ICON_LOOKUP_TOTAL_ENTRIES;
+   const char *theme = tray->icon_theme;
+   // App-provided IconThemePath overrides the configured theme.
+   if (extra && *extra && count < MAX_ICON_CANDIDATES)
+@@ -495,13 +509,18 @@
+   if (count == 0 && theme && *theme)
+     scan_named_theme(tray, theme, name, target, cands, &count, &budget, 40000,
+                      variants, nvariants);
+-  if (count == 0 && (!theme || strcmp(theme, "hicolor") != 0))
++  if (count == 0 && (!theme || strcmp(theme, "hicolor") != 0)) {
++    budget = MAX_ICON_LOOKUP_ENTRIES;
+     scan_named_theme(tray, "hicolor", name, target, cands, &count, &budget,
+                      30000, variants, nvariants);
+-  if (count == 0 && (!theme || strcmp(theme, "Adwaita") != 0))
++  }
++  if (count == 0 && (!theme || strcmp(theme, "Adwaita") != 0)) {
++    budget = MAX_ICON_LOOKUP_ENTRIES;
+     scan_named_theme(tray, "Adwaita", name, target, cands, &count, &budget,
+                      20000, variants, nvariants);
++  }
+   if (count == 0) {
++    budget = MAX_ICON_LOOKUP_ENTRIES;
+     // Search remaining themes and loose icon files.
+     for (int i = 0; i < tray->basedir_count && count < MAX_ICON_CANDIDATES;
+          i++) {
+@@ -512,8 +531,10 @@
+         continue;
+       }
+       struct dirent *e;
+-      while ((e = readdir(rd)) && count < MAX_ICON_CANDIDATES && budget > 0) {
++      while ((e = readdir(rd)) && count < MAX_ICON_CANDIDATES && budget > 0 &&
++             icon_lookup_total_budget > 0) {
+         budget--;
++        icon_lookup_total_budget--;
+         if (e->d_name[0] == '.')
+           continue;
+         char p[1600];

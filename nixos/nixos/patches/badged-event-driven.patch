@@ -1,0 +1,149 @@
+diff --git a/src/listener.rs b/src/listener.rs
+index 33a4d03..ae8039a 100644
+--- a/src/listener.rs
++++ b/src/listener.rs
+@@ -57,14 +57,50 @@ struct SharedInner {
+     active: Option<ActiveRequest>,
+ }
+ 
++/// Sends UI events and pokes the UI's wakeup socket on every send, so the
++/// UI can block in the main loop instead of polling the channel on a
++/// timer. One byte per event is enough: the receiver drains the channel
++/// fully on every wakeup, and a full socket buffer still reads as
++/// readable, so no wakeup can be lost.
++pub struct EventSender {
++    tx: mpsc::Sender<UiEvent>,
++    wake: std::os::unix::net::UnixStream,
++}
++
++impl EventSender {
++    pub fn new(tx: mpsc::Sender<UiEvent>, wake: std::os::unix::net::UnixStream) -> Self {
++        Self { tx, wake }
++    }
++
++    pub fn send(&self, event: UiEvent) -> Result<(), mpsc::SendError<UiEvent>> {
++        let result = self.tx.send(event);
++        if result.is_ok() {
++            // The socket is non-blocking; WouldBlock here only means
++            // unread wakeups are already pending, which is fine.
++            use std::io::Write;
++            let _ = (&self.wake).write_all(&[1]);
++        }
++        result
++    }
++}
++
++impl Clone for EventSender {
++    fn clone(&self) -> Self {
++        Self {
++            tx: self.tx.clone(),
++            wake: self.wake.try_clone().expect("clone wakeup socket"),
++        }
++    }
++}
++
+ /// State shared between listener and UI for session control.
+ pub struct SharedState {
+-    event_tx: mpsc::Sender<UiEvent>,
++    event_tx: EventSender,
+     inner: RefCell<SharedInner>,
+ }
+ 
+ impl SharedState {
+-    pub fn new(event_tx: mpsc::Sender<UiEvent>) -> Rc<Self> {
++    pub fn new(event_tx: EventSender) -> Rc<Self> {
+         Rc::new(Self {
+             event_tx,
+             inner: RefCell::new(SharedInner {
+diff --git a/src/main.rs b/src/main.rs
+index ad048f5..581abd1 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3,14 +3,21 @@
+ mod listener;
+ mod ui;
+ 
+-use listener::{BadgedListener, SharedState};
++use listener::{BadgedListener, EventSender, SharedState};
+ use ui::UiChannels;
+ 
+ fn main() {
+     gtk4::init().expect("Failed to initialize GTK4");
+ 
+     let (event_tx, event_rx) = std::sync::mpsc::channel();
+-    let shared = SharedState::new(event_tx);
++    // Wakeup socketpair: EventSender pokes the write end on every event
++    // and the UI watches the read end, so the UI blocks in the main loop
++    // when idle instead of polling the channel on a timer.
++    let (wake_tx, wake_rx) = std::os::unix::net::UnixStream::pair()
++        .expect("create wakeup socketpair");
++    wake_tx.set_nonblocking(true).expect("set wakeup socket non-blocking");
++    wake_rx.set_nonblocking(true).expect("set wakeup socket non-blocking");
++    let shared = SharedState::new(EventSender::new(event_tx, wake_tx));
+ 
+     // Create and register the polkit listener.
+     let agent_listener = BadgedListener::new(shared.clone());
+@@ -20,5 +27,9 @@ fn main() {
+     eprintln!("[main] Polkit agent registered");
+ 
+     // Run the GTK4 UI (blocks until app exits).
+-    ui::run(UiChannels { event_rx, shared });
++    ui::run(UiChannels {
++        event_rx,
++        wake_rx,
++        shared,
++    });
+ }
+diff --git a/src/ui.rs b/src/ui.rs
+index 33c8408..2a2dbd3 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -11,6 +11,8 @@ use crate::listener::{SharedState, UiEvent};
+ 
+ pub struct UiChannels {
+     pub event_rx: mpsc::Receiver<UiEvent>,
++    /// Read end of the wakeup socketpair; poked by every event send.
++    pub wake_rx: std::os::unix::net::UnixStream,
+     pub shared: Rc<SharedState>,
+ }
+ 
+@@ -250,7 +252,11 @@ fn build_window(app: &gtk4::Application) -> (gtk4::Window, Widgets) {
+ }
+ 
+ fn setup_ui(window: gtk4::Window, widgets: Widgets, channels: UiChannels) {
+-    let UiChannels { event_rx, shared } = channels;
++    let UiChannels {
++        event_rx,
++        wake_rx,
++        shared,
++    } = channels;
+     let users: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+     let initializing: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+     let current_request_id: Rc<RefCell<Option<u64>>> = Rc::new(RefCell::new(None));
+@@ -268,7 +274,9 @@ fn setup_ui(window: gtk4::Window, widgets: Widgets, channels: UiChannels) {
+         auth_button,
+     } = widgets;
+ 
+-    // Poll listener events every 50ms.
++    // Drain listener events as they arrive: the sender pokes a wakeup
++    // socket on every event (see listener::EventSender), so this blocks
++    // in the main loop with no timer while idle.
+     let window_c = window.clone();
+     let message_label_c = message_label.clone();
+     let fingerprint_label_c = fingerprint_label.clone();
+@@ -284,7 +292,14 @@ fn setup_ui(window: gtk4::Window, widgets: Widgets, channels: UiChannels) {
+     let initializing_c = initializing.clone();
+     let current_request_id_c = current_request_id.clone();
+ 
+-    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
++    use std::os::fd::AsRawFd;
++    let wake_fd = wake_rx.as_raw_fd();
++    glib::unix_fd_add_local(wake_fd, glib::IOCondition::IN, move |_fd, _| {
++        use std::io::Read;
++        // Drain the wakeup socket first; events sent re-entrantly while
++        // handling poke it again and re-fire this source.
++        let mut buf = [0u8; 256];
++        while matches!((&wake_rx).read(&mut buf), Ok(n) if n > 0) {}
+         while let Ok(event) = event_rx.try_recv() {
+             match event {
+                 UiEvent::ShowDialog {

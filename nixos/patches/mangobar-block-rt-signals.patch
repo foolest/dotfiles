@@ -1,0 +1,44 @@
+--- a/mangobar.c
++++ b/mangobar.c
+@@ -5393,7 +5393,7 @@
+ static void register_custom_signals(void) {
+   signal_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+   if (signal_fd < 0)
+-    return;
++    goto unblock_rt_signals;
+   for (size_t pi = 0; pi < g_config_set.count; pi++) {
+     MangoConfig *cfg = &g_config_set.profiles[pi].config;
+     for (int i = 0; i < cfg->custom_count; i++) {
+@@ -5423,6 +5423,16 @@
+               pi, cm->name, cm->signal, signo);
+     }
+   }
++
++unblock_rt_signals: {
++  // Deliver signals pending since startup; they only set dirty flags,
++  // so the first refresh re-runs modules against the latest state.
++  sigset_t rt_signals;
++  sigemptyset(&rt_signals);
++  for (int s = SIGRTMIN; s <= SIGRTMAX; s++)
++    sigaddset(&rt_signals, s);
++  sigprocmask(SIG_UNBLOCK, &rt_signals, NULL);
++}
+ }
+ 
+ static void event_loop() {
+@@ -5844,6 +5854,15 @@
+ }
+ 
+ int main(int argc, char **argv) {
++  // Block RT signals until register_custom_signals() installs handlers:
++  // one arriving during init would otherwise terminate the bar before
++  // its first frame. Blocked signals stay pending until then.
++  sigset_t rt_signals;
++  sigemptyset(&rt_signals);
++  for (int s = SIGRTMIN; s <= SIGRTMAX; s++)
++    sigaddset(&rt_signals, s);
++  sigprocmask(SIG_BLOCK, &rt_signals, NULL);
++
+   // Honor the user's locale for strftime (e.g. Chinese month/day names).
+   setlocale(LC_TIME, "");
+ 

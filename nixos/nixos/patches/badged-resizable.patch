@@ -1,0 +1,10 @@
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -112,7 +112,6 @@
+         .application(app)
+         .title("Authentication Required")
+         .default_width(380)
+-        .resizable(false)
+         .modal(true)
+         .build();
+ 
